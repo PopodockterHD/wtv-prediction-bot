@@ -1,6 +1,8 @@
 import os
 import sqlite3
 import asyncio
+import traceback
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -11,7 +13,7 @@ from discord.ext import commands, tasks
 
 
 # ============================================================
-# WTV Prediction Bot V5
+# WTV Prediction Bot V6
 # ============================================================
 # V5:
 # - KEINE manuelle Fahrerliste mehr
@@ -28,6 +30,7 @@ from discord.ext import commands, tasks
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 GUILD_ID = os.getenv("GUILD_ID")
+CLEAR_GLOBAL_COMMANDS = os.getenv("CLEAR_GLOBAL_COMMANDS", "0") == "1"
 MANAGER_ROLE_NAME = os.getenv("PREDICTION_ROLE_NAME", "Predictionleitung")
 DB_PATH = os.getenv("DB_PATH", "predictions.db")
 
@@ -64,10 +67,15 @@ db_lock = asyncio.Lock()
 # DB
 # ============================================================
 
+@contextmanager
 def get_db():
-    con = sqlite3.connect(DB_PATH)
+    con = sqlite3.connect(DB_PATH, timeout=1.0)
     con.row_factory = sqlite3.Row
-    return con
+    try:
+        with con:
+            yield con
+    finally:
+        con.close()
 
 
 def table_columns(con, table):
@@ -156,6 +164,7 @@ def init_db():
         for column, definition in [
             ("fastest_lap_result", "TEXT"),
             ("dnf_result", "TEXT"),
+            ("dnf_count_result", "INTEGER"),
             ("safety_car_result", "TEXT"),
             ("has_sprint", "INTEGER NOT NULL DEFAULT 0"),
             ("sprint_p1_result", "TEXT"),
@@ -170,6 +179,7 @@ def init_db():
         for column, definition in [
             ("fastest_lap", "TEXT"),
             ("dnf", "TEXT"),
+            ("dnf_count", "INTEGER"),
             ("safety_car", "TEXT"),
             ("sprint_p1", "TEXT"),
             ("sprint_p2", "TEXT"),
@@ -177,6 +187,11 @@ def init_db():
         ]:
             add_column(con, "predictions", column, definition)
 
+        # Legacy-Tipps ohne DNF entsprechen eindeutig der Anzahl 0.
+        # Ein früher ausgewählter DNF-Fahrer sagt nichts über die Gesamtanzahl aus.
+        con.execute("""UPDATE predictions SET dnf_count=0
+                       WHERE dnf_count IS NULL AND (dnf IS NULL OR dnf='')
+                       AND round_id IN (SELECT id FROM rounds WHERE status!='SCORED')""")
         con.commit()
 
 
@@ -254,6 +269,26 @@ def valid_human_member(member: Optional[discord.Member]) -> bool:
     return member is not None and not member.bot
 
 
+async def reply(interaction, *args, **kwargs):
+    if interaction.response.is_done():
+        await interaction.followup.send(*args, **kwargs)
+    else:
+        await interaction.response.send_message(*args, **kwargs)
+
+
+def dnf_display(pred):
+    if pred["dnf_count"] is not None:
+        return str(pred["dnf_count"])
+    return f"Alter Fahrertipp: {driver_name(pred['dnf'])}" if pred["dnf"] else "Kein DNF (alter Tipp)"
+
+
+def round_still_open(con, round_id):
+    actual = con.execute("SELECT * FROM rounds WHERE id=?", (round_id,)).fetchone()
+    return bool(actual and actual["status"] == "OPEN" and (
+        not has_deadline(actual) or datetime.fromisoformat(actual["deadline_utc"]) > datetime.now(timezone.utc)
+    ))
+
+
 def status_text(status: str) -> str:
     return {
         "OPEN": "🟢 Offen",
@@ -270,7 +305,7 @@ def scoring_text(has_sprint: bool) -> str:
         f"🥉 P3: **{POINTS_P3} P**\n"
         f"↔️ Podium richtige Person, falscher Platz: **{POINTS_PODIUM_WRONG_POSITION} P**\n"
         f"⚡ Fastest Lap: **{POINTS_FASTEST_LAP} P**\n"
-        f"💥 DNF: **{POINTS_DNF} P**\n"
+        f"💥 Exakte DNF-Anzahl: **{POINTS_DNF} P**\n"
         f"🚨 Safety Car: **{POINTS_SAFETY_CAR} P**"
     )
 
@@ -348,7 +383,7 @@ async def require_manager(interaction: discord.Interaction) -> bool:
 # ============================================================
 
 async def bonus_question_autocomplete(interaction, current):
-    row = await current_round()
+    row = await current_round() or await current_round(include_scored=True)
     if not row:
         return []
 
@@ -423,14 +458,15 @@ def score_prediction(pred: sqlite3.Row, result: sqlite3.Row) -> int:
     if same_driver(pred["fastest_lap"], result["fastest_lap_result"]):
         points += POINTS_FASTEST_LAP
 
-    # DNF: None/Kein DNF wird intern als leer gespeichert.
-    pred_dnf = pred["dnf"] or ""
-    result_dnf = result["dnf_result"] or ""
-    if (
-        (not pred_dnf and not result_dnf)
-        or (pred_dnf and result_dnf and same_driver(pred_dnf, result_dnf))
-    ):
-        points += POINTS_DNF
+    # Neue Ergebnisse werden nach Anzahl gewertet; Legacy-Ergebnisse behalten ihre Logik.
+    if result["dnf_count_result"] is not None:
+        if pred["dnf_count"] is not None and pred["dnf_count"] == result["dnf_count_result"]:
+            points += POINTS_DNF
+    else:
+        pred_dnf = pred["dnf"] or ""
+        result_dnf = result["dnf_result"] or ""
+        if (not pred_dnf and not result_dnf) or (pred_dnf and result_dnf and same_driver(pred_dnf, result_dnf)):
+            points += POINTS_DNF
 
     if norm(pred["safety_car"]) == norm(result["safety_car_result"]):
         points += POINTS_SAFETY_CAR
@@ -542,7 +578,16 @@ async def setup_hook():
         guild = discord.Object(id=int(GUILD_ID))
         tree.copy_global_to(guild=guild)
         synced = await tree.sync(guild=guild)
-        print(f"✅ {len(synced)} Commands auf Guild {GUILD_ID} synchronisiert.")
+        print(f"✅ {len(synced)} Commands auf Guild {GUILD_ID} synchronisiert: " + ", ".join(c.name for c in synced), flush=True)
+        if CLEAR_GLOBAL_COMMANDS:
+            commands_to_restore = tree.get_commands()
+            try:
+                tree.clear_commands(guild=None)
+                await tree.sync()
+                print("✅ Alte globale Commands entfernt.", flush=True)
+            finally:
+                for command in commands_to_restore:
+                    tree.add_command(command)
     else:
         synced = await tree.sync()
         print(f"✅ {len(synced)} globale Commands synchronisiert.")
@@ -550,7 +595,7 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    print(f"🏁 WTV Prediction Bot V5 online als {bot.user} ({bot.user.id})")
+    print(f"🏁 WTV Prediction Bot V6 online als {bot.user} ({bot.user.id})")
     if not reminder_loop.is_running():
         reminder_loop.start()
 
@@ -579,6 +624,7 @@ async def newprediction(
     deadline: Optional[str] = None,
     erinnerungs_channel: Optional[discord.TextChannel] = None,
 ):
+    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
 
@@ -586,7 +632,7 @@ async def newprediction(
     if existing:
         existing = await maybe_auto_close(existing)
         if existing and existing["status"] in ("OPEN", "CLOSED"):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 f"❌ **{existing['grand_prix']}** ist noch nicht ausgewertet.",
                 ephemeral=True,
             )
@@ -598,14 +644,14 @@ async def newprediction(
         try:
             local_deadline = parse_deadline(deadline)
         except ValueError:
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Deadline-Format: `TT.MM.JJJJ HH:MM`, z. B. `06.09.2026 14:55`.",
                 ephemeral=True,
             )
             return
 
         if local_deadline <= datetime.now(VIENNA):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Die Deadline muss in der Zukunft liegen.",
                 ephemeral=True,
             )
@@ -621,6 +667,9 @@ async def newprediction(
 
     async with db_lock:
         with get_db() as con:
+            if con.execute("SELECT 1 FROM rounds WHERE status IN ('OPEN','CLOSED') LIMIT 1").fetchone():
+                await reply(interaction, "❌ Es gibt bereits eine nicht ausgewertete Runde.", ephemeral=True)
+                return
             con.execute(
                 """
                 INSERT INTO rounds (
@@ -679,7 +728,7 @@ async def newprediction(
         inline=False,
     )
     e.set_footer(text="Tipp abgeben oder ändern: /predict")
-    await interaction.response.send_message(embed=e)
+    await reply(interaction, embed=e)
 
 
 # ============================================================
@@ -694,7 +743,7 @@ async def newprediction(
     p3="P3",
     fastest_lap="Fahrer mit der schnellsten Rennrunde",
     safety_car="Kommt mindestens ein Safety Car?",
-    dnf="Optional: ein Fahrer, der DNF geht. Leer = kein DNF",
+    dnf_anzahl="Anzahl der DNFs im Hauptrennen (0–22)",
     sprint_p1="Nur bei Sprint-Wochenenden",
     sprint_p2="Nur bei Sprint-Wochenenden",
     sprint_p3="Nur bei Sprint-Wochenenden",
@@ -713,16 +762,17 @@ async def predict(
     p3: discord.Member,
     fastest_lap: discord.Member,
     safety_car: app_commands.Choice[str],
-    dnf: Optional[discord.Member] = None,
+    dnf_anzahl: app_commands.Range[int, 0, 22],
     sprint_p1: Optional[discord.Member] = None,
     sprint_p2: Optional[discord.Member] = None,
     sprint_p3: Optional[discord.Member] = None,
 ):
+    await interaction.response.defer(ephemeral=True)
     row = await current_round()
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Aktuell ist keine Prediction-Runde offen.",
             ephemeral=True,
         )
@@ -730,21 +780,14 @@ async def predict(
 
     normal_members = [pole, p1, p2, p3, fastest_lap]
     if any(not valid_human_member(x) for x in normal_members):
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Bots können nicht als Fahrer ausgewählt werden.",
             ephemeral=True,
         )
         return
 
-    if dnf is not None and dnf.bot:
-        await interaction.response.send_message(
-            "❌ Ein Bot kann kein DNF-Tipp sein.",
-            ephemeral=True,
-        )
-        return
-
     if len({p1.id, p2.id, p3.id}) != 3:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ P1, P2 und P3 müssen drei unterschiedliche Fahrer sein.",
             ephemeral=True,
         )
@@ -754,7 +797,7 @@ async def predict(
 
     if row["has_sprint"]:
         if any(x is None for x in sprint_members):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Dieses Wochenende hat einen Sprint. "
                 "Bitte Sprint P1, P2 und P3 ausfüllen.",
                 ephemeral=True,
@@ -762,14 +805,14 @@ async def predict(
             return
 
         if any(x.bot for x in sprint_members):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Bots können nicht als Sprint-Fahrer ausgewählt werden.",
                 ephemeral=True,
             )
             return
 
         if len({x.id for x in sprint_members}) != 3:
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Sprint P1, P2 und P3 müssen unterschiedlich sein.",
                 ephemeral=True,
             )
@@ -783,7 +826,7 @@ async def predict(
         "p2": pack_member(p2),
         "p3": pack_member(p3),
         "fastest_lap": pack_member(fastest_lap),
-        "dnf": pack_member(dnf) if dnf else None,
+        "dnf_count": dnf_anzahl,
         "sprint_p1": pack_member(sprint_members[0]) if sprint_members[0] else None,
         "sprint_p2": pack_member(sprint_members[1]) if sprint_members[1] else None,
         "sprint_p3": pack_member(sprint_members[2]) if sprint_members[2] else None,
@@ -791,12 +834,15 @@ async def predict(
 
     async with db_lock:
         with get_db() as con:
+            if not round_still_open(con, row["id"]):
+                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
+                return
             con.execute(
                 """
                 INSERT INTO predictions (
                     round_id, user_id, user_name,
                     pole, p1, p2, p3,
-                    fastest_lap, dnf, safety_car,
+                    fastest_lap, dnf_count, safety_car,
                     sprint_p1, sprint_p2, sprint_p3,
                     submitted_at_utc, points
                 )
@@ -808,7 +854,8 @@ async def predict(
                     p2=excluded.p2,
                     p3=excluded.p3,
                     fastest_lap=excluded.fastest_lap,
-                    dnf=excluded.dnf,
+                    dnf_count=excluded.dnf_count,
+                    dnf=NULL,
                     safety_car=excluded.safety_car,
                     sprint_p1=excluded.sprint_p1,
                     sprint_p2=excluded.sprint_p2,
@@ -825,7 +872,7 @@ async def predict(
                     packed["p2"],
                     packed["p3"],
                     packed["fastest_lap"],
-                    packed["dnf"],
+                    packed["dnf_count"],
                     safety_car.value,
                     packed["sprint_p1"],
                     packed["sprint_p2"],
@@ -844,7 +891,7 @@ async def predict(
             f"🥈 P2: **{p2.display_name}**\n"
             f"🥉 P3: **{p3.display_name}**\n"
             f"⚡ Fastest Lap: **{fastest_lap.display_name}**\n"
-            f"💥 DNF: **{dnf.display_name if dnf else 'Kein DNF'}**\n"
+            f"💥 DNF: **{dnf_anzahl}**\n"
             f"🚨 Safety Car: **{safety_car.value}**"
         ),
         inline=False,
@@ -867,7 +914,7 @@ async def predict(
         e.add_field(name="Deadline", value="Keine feste Deadline", inline=False)
 
     e.set_footer(text="Solange die Runde offen ist, kannst du /predict erneut verwenden.")
-    await interaction.response.send_message(embed=e, ephemeral=True)
+    await reply(interaction, embed=e, ephemeral=True)
 
 
 # ============================================================
@@ -883,11 +930,12 @@ async def predict(
 )
 async def addbonusquestion(
     interaction: discord.Interaction,
-    frage: str,
-    option_a: str,
-    option_b: str,
+    frage: app_commands.Range[str, 1, 200],
+    option_a: app_commands.Range[str, 1, 100],
+    option_b: app_commands.Range[str, 1, 100],
     punkte: app_commands.Range[int, 1, 20] = 3,
 ):
+    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
 
@@ -895,21 +943,24 @@ async def addbonusquestion(
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Keine offene Prediction-Runde.",
             ephemeral=True,
         )
         return
 
-    if norm(option_a) == norm(option_b):
-        await interaction.response.send_message(
-            "❌ Die beiden Antwortmöglichkeiten müssen unterschiedlich sein.",
+    if not clean(frage) or not clean(option_a) or not clean(option_b) or norm(option_a) == norm(option_b):
+        await reply(interaction, 
+            "❌ Frage und Antworten dürfen nicht leer sein; die Antworten müssen unterschiedlich sein.",
             ephemeral=True,
         )
         return
 
     async with db_lock:
         with get_db() as con:
+            if not round_still_open(con, row["id"]):
+                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
+                return
             cur = con.execute(
                 """
                 INSERT INTO bonus_questions (
@@ -931,7 +982,7 @@ async def addbonusquestion(
             qid = cur.lastrowid
             con.commit()
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         f"🎁 Bonusfrage **#{qid}** hinzugefügt:\n"
         f"**{clean(frage)}**\n"
         f"`{clean(option_a)}` oder `{clean(option_b)}` · **{punkte} P**"
@@ -988,11 +1039,12 @@ async def bonuspredict(
     frage: str,
     antwort: str,
 ):
+    await interaction.response.defer(ephemeral=True)
     row = await current_round()
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Aktuell sind keine Bonus-Predictions offen.",
             ephemeral=True,
         )
@@ -1001,7 +1053,7 @@ async def bonuspredict(
     try:
         qid = int(frage)
     except ValueError:
-        await interaction.response.send_message("❌ Ungültige Bonusfrage.", ephemeral=True)
+        await reply(interaction, "❌ Ungültige Bonusfrage.", ephemeral=True)
         return
 
     async with db_lock:
@@ -1015,11 +1067,11 @@ async def bonuspredict(
             ).fetchone()
 
     if not q:
-        await interaction.response.send_message("❌ Bonusfrage nicht gefunden.", ephemeral=True)
+        await reply(interaction, "❌ Bonusfrage nicht gefunden.", ephemeral=True)
         return
 
     if norm(antwort) not in {norm(q["option_a"]), norm(q["option_b"])}:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Bitte eine der beiden Antwortmöglichkeiten auswählen.",
             ephemeral=True,
         )
@@ -1029,6 +1081,13 @@ async def bonuspredict(
 
     async with db_lock:
         with get_db() as con:
+            if not round_still_open(con, row["id"]):
+                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
+                return
+            current_q = con.execute("SELECT correct_answer FROM bonus_questions WHERE id=?", (qid,)).fetchone()
+            if not current_q or current_q["correct_answer"] is not None:
+                await reply(interaction, "❌ Diese Bonusfrage ist nicht mehr offen.", ephemeral=True)
+                return
             con.execute(
                 """
                 INSERT INTO bonus_answers (
@@ -1053,7 +1112,7 @@ async def bonuspredict(
             )
             con.commit()
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         f"✅ Bonusfrage **#{qid}** gespeichert: **{answer}**",
         ephemeral=True,
     )
@@ -1070,13 +1129,14 @@ async def setbonusanswer(
     frage: str,
     antwort: str,
 ):
+    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
 
     try:
         qid = int(frage)
     except ValueError:
-        await interaction.response.send_message("❌ Ungültige Bonusfrage.", ephemeral=True)
+        await reply(interaction, "❌ Ungültige Bonusfrage.", ephemeral=True)
         return
 
     async with db_lock:
@@ -1087,14 +1147,14 @@ async def setbonusanswer(
             ).fetchone()
 
             if not q:
-                await interaction.response.send_message(
+                await reply(interaction, 
                     "❌ Bonusfrage nicht gefunden.",
                     ephemeral=True,
                 )
                 return
 
             if norm(antwort) not in {norm(q["option_a"]), norm(q["option_b"])}:
-                await interaction.response.send_message(
+                await reply(interaction, 
                     "❌ Ungültige Antwort.",
                     ephemeral=True,
                 )
@@ -1120,7 +1180,7 @@ async def setbonusanswer(
             )
             con.commit()
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         f"✅ Bonusfrage **#{qid}** ausgewertet. Richtige Antwort: **{correct}**"
     )
 
@@ -1137,7 +1197,7 @@ async def setbonusanswer(
     p3="P3",
     fastest_lap="Schnellste Rennrunde",
     safety_car="Gab es mindestens ein Safety Car?",
-    dnf="Optional: ein DNF-Fahrer. Leer = kein DNF",
+    dnf_anzahl="Tatsächliche Anzahl der DNFs im Hauptrennen (0–22)",
     sprint_p1="Nur beim Sprint",
     sprint_p2="Nur beim Sprint",
     sprint_p3="Nur beim Sprint",
@@ -1156,18 +1216,19 @@ async def setpredictionresult(
     p3: discord.Member,
     fastest_lap: discord.Member,
     safety_car: app_commands.Choice[str],
-    dnf: Optional[discord.Member] = None,
+    dnf_anzahl: app_commands.Range[int, 0, 22],
     sprint_p1: Optional[discord.Member] = None,
     sprint_p2: Optional[discord.Member] = None,
     sprint_p3: Optional[discord.Member] = None,
 ):
+    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
 
     row = await current_round()
 
     if not row:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Keine Runde zum Auswerten.",
             ephemeral=True,
         )
@@ -1175,21 +1236,14 @@ async def setpredictionresult(
 
     normal_members = [pole, p1, p2, p3, fastest_lap]
     if any(not valid_human_member(x) for x in normal_members):
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Bots können nicht als Fahrer ausgewählt werden.",
             ephemeral=True,
         )
         return
 
-    if dnf is not None and dnf.bot:
-        await interaction.response.send_message(
-            "❌ Ein Bot kann kein DNF-Fahrer sein.",
-            ephemeral=True,
-        )
-        return
-
     if len({p1.id, p2.id, p3.id}) != 3:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ P1, P2 und P3 müssen unterschiedlich sein.",
             ephemeral=True,
         )
@@ -1199,29 +1253,27 @@ async def setpredictionresult(
 
     if row["has_sprint"]:
         if any(x is None for x in sprint_members):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Sprint P1, P2 und P3 fehlen.",
                 ephemeral=True,
             )
             return
 
         if any(x.bot for x in sprint_members):
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Bots können nicht als Sprint-Fahrer ausgewählt werden.",
                 ephemeral=True,
             )
             return
 
         if len({x.id for x in sprint_members}) != 3:
-            await interaction.response.send_message(
+            await reply(interaction, 
                 "❌ Sprint P1/P2/P3 müssen unterschiedlich sein.",
                 ephemeral=True,
             )
             return
     else:
         sprint_members = [None, None, None]
-
-    await interaction.response.defer()
 
     async with db_lock:
         with get_db() as con:
@@ -1234,7 +1286,8 @@ async def setpredictionresult(
                     p2_result=?,
                     p3_result=?,
                     fastest_lap_result=?,
-                    dnf_result=?,
+                    dnf_count_result=?,
+                    dnf_result=NULL,
                     safety_car_result=?,
                     sprint_p1_result=?,
                     sprint_p2_result=?,
@@ -1247,7 +1300,7 @@ async def setpredictionresult(
                     pack_member(p2),
                     pack_member(p3),
                     pack_member(fastest_lap),
-                    pack_member(dnf) if dnf else None,
+                    dnf_anzahl,
                     safety_car.value,
                     pack_member(sprint_members[0]) if sprint_members[0] else None,
                     pack_member(sprint_members[1]) if sprint_members[1] else None,
@@ -1301,7 +1354,7 @@ async def setpredictionresult(
             f"🥈 **{p2.display_name}**\n"
             f"🥉 **{p3.display_name}**\n"
             f"⚡ Fastest Lap: **{fastest_lap.display_name}**\n"
-            f"💥 DNF: **{dnf.display_name if dnf else 'Kein DNF'}**\n"
+            f"💥 DNF: **{dnf_anzahl}**\n"
             f"🚨 Safety Car: **{safety_car.value}**"
         ),
         inline=False,
@@ -1383,7 +1436,7 @@ async def myprediction(interaction: discord.Interaction):
             f"🥈 P2: **{driver_name(pred['p2'])}**\n"
             f"🥉 P3: **{driver_name(pred['p3'])}**\n"
             f"⚡ Fastest Lap: **{driver_name(pred['fastest_lap'])}**\n"
-            f"💥 DNF: **{driver_name(pred['dnf']) if pred['dnf'] else 'Kein DNF'}**\n"
+            f"💥 DNF: **{dnf_display(pred)}**\n"
             f"🚨 Safety Car: **{pred['safety_car']}**"
         ),
         inline=False,
@@ -1568,7 +1621,7 @@ async def allpredictions(interaction: discord.Interaction):
             f"P2 `{driver_name(p['p2'])}` · "
             f"P3 `{driver_name(p['p3'])}`\n"
             f"FL `{driver_name(p['fastest_lap'])}` · "
-            f"DNF `{driver_name(p['dnf']) if p['dnf'] else 'Kein DNF'}` · "
+            f"DNF `{dnf_display(p)}` · "
             f"SC `{p['safety_car']}`"
         )
 
@@ -1663,7 +1716,7 @@ async def deletepredictionround(interaction: discord.Interaction):
 
 @tree.command(name="predictionhelp", description="Zeigt die Commands des Bots.")
 async def predictionhelp(interaction: discord.Interaction):
-    e = make_embed("❓ WTV Prediction Bot V5")
+    e = make_embed("❓ WTV Prediction Bot V6")
     e.add_field(
         name="👥 Für alle",
         value=(
@@ -1781,8 +1834,15 @@ async def on_app_command_error(
     interaction: discord.Interaction,
     error: app_commands.AppCommandError,
 ):
-    print(f"AppCommandError: {error!r}")
-    msg = "❌ Beim Ausführen des Commands ist ein Fehler aufgetreten."
+    original = getattr(error, "original", error)
+    print(f"AppCommandError ({getattr(interaction.command, 'name', '?')}): {original!r}", flush=True)
+    traceback.print_exception(type(original), original, original.__traceback__)
+    if isinstance(error, app_commands.CommandSignatureMismatch):
+        msg = "❌ Alte Command-Version. Discord neu laden; bei doppelten Commands CLEAR_GLOBAL_COMMANDS prüfen."
+    elif isinstance(original, sqlite3.Error):
+        msg = "❌ Datenbankfehler. Bitte die Predictionleitung informieren (Railway Deploy Logs)."
+    else:
+        msg = "❌ Beim Ausführen des Commands ist ein Fehler aufgetreten."
 
     if interaction.response.is_done():
         await interaction.followup.send(msg, ephemeral=True)
