@@ -2,6 +2,7 @@ import os
 import sqlite3
 import asyncio
 import traceback
+from time import perf_counter
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -13,7 +14,7 @@ from discord.ext import commands, tasks
 
 
 # ============================================================
-# WTV Prediction Bot V6
+# WTV Prediction Bot V6.1
 # ============================================================
 # V5:
 # - KEINE manuelle Fahrerliste mehr
@@ -76,6 +77,22 @@ def get_db():
             yield con
     finally:
         con.close()
+
+
+async def run_db(fn):
+    """Serialisiert DB-Transaktionen, führt SQLite-I/O aber außerhalb des Discord-Event-Loops aus."""
+    queued = perf_counter()
+    async with db_lock:
+        started = perf_counter()
+        worker = asyncio.create_task(asyncio.to_thread(fn))
+        try:
+            return await asyncio.shield(worker)
+        except asyncio.CancelledError:
+            # Die laufende Transaktion vor Freigabe des Locks abschließen.
+            await worker
+            raise
+        finally:
+            print(f"[TIMING] DB {fn.__name__}: Warteschlange={(started-queued)*1000:.0f} ms Arbeit={(perf_counter()-started)*1000:.0f} ms", flush=True)
 
 
 def table_columns(con, table):
@@ -192,6 +209,10 @@ def init_db():
         con.execute("""UPDATE predictions SET dnf_count=0
                        WHERE dnf_count IS NULL AND (dnf IS NULL OR dnf='')
                        AND round_id IN (SELECT id FROM rounds WHERE status!='SCORED')""")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_rounds_status ON rounds(status, id)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_bonus_round ON bonus_questions(round_id)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_answers_round_user ON bonus_answers(round_id, user_id)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id)")
         con.commit()
 
 
@@ -269,11 +290,31 @@ def valid_human_member(member: Optional[discord.Member]) -> bool:
     return member is not None and not member.bot
 
 
+class CommandProblem(app_commands.AppCommandError):
+    """Verständliche Fehlermeldung; erst nach Freigabe des Datenbank-Locks senden."""
+
+
+def command_name(interaction):
+    return getattr(getattr(interaction, "command", None), "name", "?")
+
+
+async def ack(interaction, *, ephemeral=False):
+    started = perf_counter()
+    await interaction.response.defer(ephemeral=ephemeral)
+    print(f"[TIMING] /{command_name(interaction)} ACK={(perf_counter()-started)*1000:.0f} ms", flush=True)
+
+
 async def reply(interaction, *args, **kwargs):
-    if interaction.response.is_done():
-        await interaction.followup.send(*args, **kwargs)
-    else:
-        await interaction.response.send_message(*args, **kwargs)
+    started = perf_counter()
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(*args, **kwargs)
+        else:
+            await interaction.response.send_message(*args, **kwargs)
+    finally:
+        created = getattr(interaction, "created_at", None)
+        total = f" total={(datetime.now(timezone.utc)-created).total_seconds()*1000:.0f} ms" if created else ""
+        print(f"[TIMING] /{command_name(interaction)} Antwort-Netzwerk={(perf_counter()-started)*1000:.0f} ms{total}", flush=True)
 
 
 def dnf_display(pred):
@@ -287,6 +328,16 @@ def round_still_open(con, round_id):
     return bool(actual and actual["status"] == "OPEN" and (
         not has_deadline(actual) or datetime.fromisoformat(actual["deadline_utc"]) > datetime.now(timezone.utc)
     ))
+
+
+def closed_reason(row):
+    if not row:
+        return "❌ Es gibt noch keine Prediction-Runde. Die Predictionleitung muss `/newprediction` verwenden."
+    if row["status"] == "SCORED":
+        return f"❌ **{row['grand_prix']}** wurde bereits ausgewertet. Die Tippabgabe ist geschlossen."
+    if row["status"] == "CLOSED":
+        return f"❌ **{row['grand_prix']}** ist geschlossen. Die Tippabgabe ist beendet; das Ergebnis steht noch aus."
+    return "❌ Diese Runde ist nicht offen. Bitte `/predictioninfo` prüfen."
 
 
 def status_text(status: str) -> str:
@@ -320,22 +371,15 @@ def scoring_text(has_sprint: bool) -> str:
     return result
 
 
-async def current_round(include_scored: bool = False):
-    async with db_lock:
-        with get_db() as con:
-            if include_scored:
-                return con.execute(
-                    "SELECT * FROM rounds ORDER BY id DESC LIMIT 1"
-                ).fetchone()
+def read_current_round(include_scored):
+    with get_db() as con:
+        if include_scored:
+            return con.execute("SELECT * FROM rounds ORDER BY id DESC LIMIT 1").fetchone()
+        return con.execute("SELECT * FROM rounds WHERE status IN ('OPEN','CLOSED') ORDER BY id DESC LIMIT 1").fetchone()
 
-            return con.execute(
-                """
-                SELECT * FROM rounds
-                WHERE status IN ('OPEN','CLOSED')
-                ORDER BY id DESC
-                LIMIT 1
-                """
-            ).fetchone()
+
+async def current_round(include_scored: bool = False):
+    return await run_db(lambda: read_current_round(include_scored))
 
 
 async def maybe_auto_close(row):
@@ -346,11 +390,12 @@ async def maybe_auto_close(row):
     if datetime.now(timezone.utc) < deadline:
         return row
 
-    async with db_lock:
+    def _db_maybe_auto_close_0():
         with get_db() as con:
-            con.execute("UPDATE rounds SET status='CLOSED' WHERE id=?", (row["id"],))
+            con.execute("UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'", (row["id"],))
             con.commit()
             return con.execute("SELECT * FROM rounds WHERE id=?", (row["id"],)).fetchone()
+    return await run_db(_db_maybe_auto_close_0)
 
 
 # ============================================================
@@ -387,7 +432,7 @@ async def bonus_question_autocomplete(interaction, current):
     if not row:
         return []
 
-    async with db_lock:
+    def _db_bonus_question_autocomplete_0():
         with get_db() as con:
             questions = con.execute(
                 """
@@ -398,6 +443,8 @@ async def bonus_question_autocomplete(interaction, current):
                 """,
                 (row["id"],),
             ).fetchall()
+        return questions
+    questions = await run_db(_db_bonus_question_autocomplete_0)
 
     q = current.casefold().strip()
     result = []
@@ -416,12 +463,14 @@ async def bonus_answer_autocomplete(interaction, current):
     except Exception:
         return []
 
-    async with db_lock:
+    def _db_bonus_answer_autocomplete_0():
         with get_db() as con:
             qrow = con.execute(
                 "SELECT option_a, option_b FROM bonus_questions WHERE id=?",
                 (question_id,),
             ).fetchone()
+        return qrow
+    qrow = await run_db(_db_bonus_answer_autocomplete_0)
 
     if not qrow:
         return []
@@ -514,11 +563,13 @@ async def post_reminder(row: sqlite3.Row, minutes: int):
 
 @tasks.loop(minutes=1)
 async def reminder_loop():
-    async with db_lock:
+    def _db_reminder_loop_0():
         with get_db() as con:
             rows = con.execute(
                 "SELECT * FROM rounds WHERE status='OPEN'"
             ).fetchall()
+        return rows
+    rows = await run_db(_db_reminder_loop_0)
 
     now = datetime.now(timezone.utc)
 
@@ -531,34 +582,37 @@ async def reminder_loop():
         minutes_left = (deadline - now).total_seconds() / 60
 
         if minutes_left <= 0:
-            async with db_lock:
+            def _db_reminder_loop_1():
                 with get_db() as con:
                     con.execute(
-                        "UPDATE rounds SET status='CLOSED' WHERE id=?",
+                        "UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'",
                         (row["id"],),
                     )
                     con.commit()
+            await run_db(_db_reminder_loop_1)
             continue
 
         if minutes_left <= REMINDER_2_MINUTES and not row["reminder_15_sent"]:
             await post_reminder(row, REMINDER_2_MINUTES)
-            async with db_lock:
+            def _db_reminder_loop_2():
                 with get_db() as con:
                     con.execute(
                         "UPDATE rounds SET reminder_15_sent=1 WHERE id=?",
                         (row["id"],),
                     )
                     con.commit()
+            await run_db(_db_reminder_loop_2)
 
         elif minutes_left <= REMINDER_1_MINUTES and not row["reminder_60_sent"]:
             await post_reminder(row, REMINDER_1_MINUTES)
-            async with db_lock:
+            def _db_reminder_loop_3():
                 with get_db() as con:
                     con.execute(
                         "UPDATE rounds SET reminder_60_sent=1 WHERE id=?",
                         (row["id"],),
                     )
                     con.commit()
+            await run_db(_db_reminder_loop_3)
 
 
 @reminder_loop.before_loop
@@ -595,7 +649,7 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    print(f"🏁 WTV Prediction Bot V6 online als {bot.user} ({bot.user.id})")
+    print(f"🏁 WTV Prediction Bot V6.1 online als {bot.user} ({bot.user.id})")
     if not reminder_loop.is_running():
         reminder_loop.start()
 
@@ -624,9 +678,9 @@ async def newprediction(
     deadline: Optional[str] = None,
     erinnerungs_channel: Optional[discord.TextChannel] = None,
 ):
-    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=False)
 
     existing = await current_round()
     if existing:
@@ -665,11 +719,10 @@ async def newprediction(
         else interaction.channel_id
     )
 
-    async with db_lock:
+    def _db_newprediction_0():
         with get_db() as con:
             if con.execute("SELECT 1 FROM rounds WHERE status IN ('OPEN','CLOSED') LIMIT 1").fetchone():
-                await reply(interaction, "❌ Es gibt bereits eine nicht ausgewertete Runde.", ephemeral=True)
-                return
+                raise CommandProblem("❌ Es gibt bereits eine nicht ausgewertete Runde.")
             con.execute(
                 """
                 INSERT INTO rounds (
@@ -688,6 +741,7 @@ async def newprediction(
                 ),
             )
             con.commit()
+    await run_db(_db_newprediction_0)
 
     e = make_embed(f"🏁 Neue Prediction — {clean(grand_prix)}")
     e.add_field(
@@ -767,13 +821,13 @@ async def predict(
     sprint_p2: Optional[discord.Member] = None,
     sprint_p3: Optional[discord.Member] = None,
 ):
-    await interaction.response.defer(ephemeral=True)
-    row = await current_round()
+    await ack(interaction, ephemeral=True)
+    row = await current_round(include_scored=True)
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
         await reply(interaction, 
-            "❌ Aktuell ist keine Prediction-Runde offen.",
+            closed_reason(row),
             ephemeral=True,
         )
         return
@@ -832,11 +886,10 @@ async def predict(
         "sprint_p3": pack_member(sprint_members[2]) if sprint_members[2] else None,
     }
 
-    async with db_lock:
+    def _db_predict_0():
         with get_db() as con:
             if not round_still_open(con, row["id"]):
-                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
-                return
+                raise CommandProblem("❌ Die Prediction-Runde wurde inzwischen geschlossen. Es wurde nichts gespeichert.")
             con.execute(
                 """
                 INSERT INTO predictions (
@@ -881,6 +934,7 @@ async def predict(
                 ),
             )
             con.commit()
+    await run_db(_db_predict_0)
 
     e = make_embed("✅ Prediction gespeichert")
     e.add_field(
@@ -935,16 +989,16 @@ async def addbonusquestion(
     option_b: app_commands.Range[str, 1, 100],
     punkte: app_commands.Range[int, 1, 20] = 3,
 ):
-    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=False)
 
-    row = await current_round()
+    row = await current_round(include_scored=True)
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
         await reply(interaction, 
-            "❌ Keine offene Prediction-Runde.",
+            closed_reason(row),
             ephemeral=True,
         )
         return
@@ -956,11 +1010,10 @@ async def addbonusquestion(
         )
         return
 
-    async with db_lock:
+    def _db_addbonusquestion_0():
         with get_db() as con:
             if not round_still_open(con, row["id"]):
-                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
-                return
+                raise CommandProblem("❌ Die Prediction-Runde wurde inzwischen geschlossen. Es wurde nichts gespeichert.")
             cur = con.execute(
                 """
                 INSERT INTO bonus_questions (
@@ -981,6 +1034,8 @@ async def addbonusquestion(
             )
             qid = cur.lastrowid
             con.commit()
+        return qid
+    qid = await run_db(_db_addbonusquestion_0)
 
     await reply(interaction, 
         f"🎁 Bonusfrage **#{qid}** hinzugefügt:\n"
@@ -991,13 +1046,14 @@ async def addbonusquestion(
 
 @tree.command(name="bonusquestions", description="Zeigt die Bonusfragen der aktuellen Runde.")
 async def bonusquestions(interaction: discord.Interaction):
+    await ack(interaction, ephemeral=False)
     row = await current_round() or await current_round(include_scored=True)
 
     if not row:
-        await interaction.response.send_message("ℹ️ Keine Prediction-Runde.", ephemeral=True)
+        await reply(interaction, "ℹ️ Keine Prediction-Runde.", ephemeral=True)
         return
 
-    async with db_lock:
+    def _db_bonusquestions_0():
         with get_db() as con:
             questions = con.execute(
                 """
@@ -1007,9 +1063,11 @@ async def bonusquestions(interaction: discord.Interaction):
                 """,
                 (row["id"],),
             ).fetchall()
+        return questions
+    questions = await run_db(_db_bonusquestions_0)
 
     if not questions:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "ℹ️ Für diese Runde gibt es keine Bonusfragen.",
             ephemeral=True,
         )
@@ -1025,7 +1083,7 @@ async def bonusquestions(interaction: discord.Interaction):
 
     e = make_embed(f"🎁 Bonusfragen — {row['grand_prix']}", "\n\n".join(lines))
     e.set_footer(text="Antworten mit /bonuspredict")
-    await interaction.response.send_message(embed=e)
+    await reply(interaction, embed=e)
 
 
 @tree.command(name="bonuspredict", description="Beantworte eine Bonusfrage.")
@@ -1039,13 +1097,13 @@ async def bonuspredict(
     frage: str,
     antwort: str,
 ):
-    await interaction.response.defer(ephemeral=True)
-    row = await current_round()
+    await ack(interaction, ephemeral=True)
+    row = await current_round(include_scored=True)
     row = await maybe_auto_close(row)
 
     if not row or row["status"] != "OPEN":
         await reply(interaction, 
-            "❌ Aktuell sind keine Bonus-Predictions offen.",
+            closed_reason(row),
             ephemeral=True,
         )
         return
@@ -1056,7 +1114,7 @@ async def bonuspredict(
         await reply(interaction, "❌ Ungültige Bonusfrage.", ephemeral=True)
         return
 
-    async with db_lock:
+    def _db_bonuspredict_0():
         with get_db() as con:
             q = con.execute(
                 """
@@ -1065,6 +1123,8 @@ async def bonuspredict(
                 """,
                 (qid, row["id"]),
             ).fetchone()
+        return q
+    q = await run_db(_db_bonuspredict_0)
 
     if not q:
         await reply(interaction, "❌ Bonusfrage nicht gefunden.", ephemeral=True)
@@ -1079,15 +1139,13 @@ async def bonuspredict(
 
     answer = q["option_a"] if norm(antwort) == norm(q["option_a"]) else q["option_b"]
 
-    async with db_lock:
+    def _db_bonuspredict_1():
         with get_db() as con:
             if not round_still_open(con, row["id"]):
-                await reply(interaction, "❌ Die Prediction-Runde ist inzwischen geschlossen.", ephemeral=True)
-                return
+                raise CommandProblem("❌ Die Prediction-Runde wurde inzwischen geschlossen. Es wurde nichts gespeichert.")
             current_q = con.execute("SELECT correct_answer FROM bonus_questions WHERE id=?", (qid,)).fetchone()
             if not current_q or current_q["correct_answer"] is not None:
-                await reply(interaction, "❌ Diese Bonusfrage ist nicht mehr offen.", ephemeral=True)
-                return
+                raise CommandProblem("❌ Diese Bonusfrage wurde bereits ausgewertet oder gelöscht.")
             con.execute(
                 """
                 INSERT INTO bonus_answers (
@@ -1111,6 +1169,7 @@ async def bonuspredict(
                 ),
             )
             con.commit()
+    await run_db(_db_bonuspredict_1)
 
     await reply(interaction, 
         f"✅ Bonusfrage **#{qid}** gespeichert: **{answer}**",
@@ -1129,9 +1188,9 @@ async def setbonusanswer(
     frage: str,
     antwort: str,
 ):
-    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=False)
 
     try:
         qid = int(frage)
@@ -1139,7 +1198,7 @@ async def setbonusanswer(
         await reply(interaction, "❌ Ungültige Bonusfrage.", ephemeral=True)
         return
 
-    async with db_lock:
+    def _db_setbonusanswer_0():
         with get_db() as con:
             q = con.execute(
                 "SELECT * FROM bonus_questions WHERE id=?",
@@ -1147,18 +1206,10 @@ async def setbonusanswer(
             ).fetchone()
 
             if not q:
-                await reply(interaction, 
-                    "❌ Bonusfrage nicht gefunden.",
-                    ephemeral=True,
-                )
-                return
+                raise CommandProblem("❌ Bonusfrage nicht gefunden.")
 
             if norm(antwort) not in {norm(q["option_a"]), norm(q["option_b"])}:
-                await reply(interaction, 
-                    "❌ Ungültige Antwort.",
-                    ephemeral=True,
-                )
-                return
+                raise CommandProblem("❌ Ungültige Antwort. Bitte eine der hinterlegten Antwortmöglichkeiten auswählen.")
 
             correct = q["option_a"] if norm(antwort) == norm(q["option_a"]) else q["option_b"]
 
@@ -1179,6 +1230,8 @@ async def setbonusanswer(
                 (correct, q["points"], qid),
             )
             con.commit()
+        return correct
+    correct = await run_db(_db_setbonusanswer_0)
 
     await reply(interaction, 
         f"✅ Bonusfrage **#{qid}** ausgewertet. Richtige Antwort: **{correct}**"
@@ -1221,17 +1274,14 @@ async def setpredictionresult(
     sprint_p2: Optional[discord.Member] = None,
     sprint_p3: Optional[discord.Member] = None,
 ):
-    await interaction.response.defer(ephemeral=False)
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=False)
 
-    row = await current_round()
+    row = await current_round(include_scored=True)
 
-    if not row:
-        await reply(interaction, 
-            "❌ Keine Runde zum Auswerten.",
-            ephemeral=True,
-        )
+    if not row or row["status"] == "SCORED":
+        await reply(interaction, closed_reason(row), ephemeral=True)
         return
 
     normal_members = [pole, p1, p2, p3, fastest_lap]
@@ -1275,8 +1325,11 @@ async def setpredictionresult(
     else:
         sprint_members = [None, None, None]
 
-    async with db_lock:
+    def _db_setpredictionresult_0():
         with get_db() as con:
+            latest = con.execute("SELECT status FROM rounds WHERE id=?", (row["id"],)).fetchone()
+            if not latest or latest["status"] not in ("OPEN", "CLOSED"):
+                raise CommandProblem("❌ Die Runde wurde inzwischen gelöscht oder bereits ausgewertet. Bitte /predictioninfo prüfen.")
             con.execute(
                 """
                 UPDATE rounds SET
@@ -1342,6 +1395,8 @@ async def setpredictionresult(
                 (now_iso(), row["id"]),
             )
             con.commit()
+        return ranking
+    ranking = await run_db(_db_setpredictionresult_0)
 
     ranking.sort(key=lambda x: (-x[1], x[0].casefold()))
 
@@ -1384,7 +1439,7 @@ async def setpredictionresult(
         )
 
     e.set_footer(text="Offene Bonusfragen ggf. noch mit /setbonusanswer auswerten.")
-    await interaction.followup.send(embed=e)
+    await reply(interaction, embed=e)
 
 
 # ============================================================
@@ -1393,13 +1448,14 @@ async def setpredictionresult(
 
 @tree.command(name="myprediction", description="Zeigt deinen Tipp für die aktuelle oder letzte Runde.")
 async def myprediction(interaction: discord.Interaction):
+    await ack(interaction, ephemeral=True)
     row = await current_round() or await current_round(include_scored=True)
 
     if not row:
-        await interaction.response.send_message("ℹ️ Keine Prediction-Runde.", ephemeral=True)
+        await reply(interaction, "ℹ️ Keine Prediction-Runde.", ephemeral=True)
         return
 
-    async with db_lock:
+    def _db_myprediction_0():
         with get_db() as con:
             pred = con.execute(
                 """
@@ -1419,9 +1475,11 @@ async def myprediction(interaction: discord.Interaction):
                 """,
                 (row["id"], interaction.user.id),
             ).fetchall()
+        return pred, bonuses
+    pred, bonuses = await run_db(_db_myprediction_0)
 
     if not pred:
-        await interaction.response.send_message(
+        await reply(interaction, 
             f"ℹ️ Du hast für **{row['grand_prix']}** noch keinen Tipp abgegeben.",
             ephemeral=True,
         )
@@ -1468,12 +1526,13 @@ async def myprediction(interaction: discord.Interaction):
             inline=False,
         )
 
-    await interaction.response.send_message(embed=e, ephemeral=True)
+    await reply(interaction, embed=e, ephemeral=True)
 
 
 @tree.command(name="predictionstandings", description="Zeigt die Gesamtwertung.")
 async def predictionstandings(interaction: discord.Interaction):
-    async with db_lock:
+    await ack(interaction, ephemeral=False)
+    def _db_predictionstandings_0():
         with get_db() as con:
             rows = con.execute(
                 """
@@ -1510,9 +1569,11 @@ async def predictionstandings(interaction: discord.Interaction):
                 ORDER BY total DESC, user_name COLLATE NOCASE
                 """
             ).fetchall()
+        return rows
+    rows = await run_db(_db_predictionstandings_0)
 
     if not rows:
-        await interaction.response.send_message("ℹ️ Noch keine Wertung.", ephemeral=True)
+        await reply(interaction, "ℹ️ Noch keine Wertung.", ephemeral=True)
         return
 
     medals = ["🥇", "🥈", "🥉"]
@@ -1523,14 +1584,15 @@ async def predictionstandings(interaction: discord.Interaction):
             f"{prefix} **{r['user_name']}** — **{r['total']} P** · {r['races']} Rennen"
         )
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         embed=make_embed("🏆 WTV Prediction Championship", "\n".join(lines))
     )
 
 
 @tree.command(name="predictionhistory", description="Zeigt die letzten ausgewerteten Runden.")
 async def predictionhistory(interaction: discord.Interaction):
-    async with db_lock:
+    await ack(interaction, ephemeral=False)
+    def _db_predictionhistory_0():
         with get_db() as con:
             rows = con.execute(
                 """
@@ -1541,9 +1603,11 @@ async def predictionhistory(interaction: discord.Interaction):
                 LIMIT 10
                 """
             ).fetchall()
+        return rows
+    rows = await run_db(_db_predictionhistory_0)
 
     if not rows:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "ℹ️ Noch keine ausgewerteten Runden.",
             ephemeral=True,
         )
@@ -1556,18 +1620,19 @@ async def predictionhistory(interaction: discord.Interaction):
             + (" · Sprint" if r["has_sprint"] else "")
         )
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         embed=make_embed("📚 Prediction-Historie", "\n".join(lines))
     )
 
 
 @tree.command(name="predictioninfo", description="Zeigt die aktuelle Prediction-Runde.")
 async def predictioninfo(interaction: discord.Interaction):
+    await ack(interaction, ephemeral=False)
     row = await current_round() or await current_round(include_scored=True)
     row = await maybe_auto_close(row)
 
     if not row:
-        await interaction.response.send_message("ℹ️ Keine Prediction-Runde.", ephemeral=True)
+        await reply(interaction, "ℹ️ Keine Prediction-Runde.", ephemeral=True)
         return
 
     e = make_embed(f"🏎️ {row['grand_prix']}")
@@ -1584,20 +1649,21 @@ async def predictioninfo(interaction: discord.Interaction):
         )
 
     e.add_field(name="Punktesystem", value=scoring_text(bool(row["has_sprint"])), inline=False)
-    await interaction.response.send_message(embed=e)
+    await reply(interaction, embed=e)
 
 
 @tree.command(name="allpredictions", description="Zeigt der Predictionleitung alle Tipps.")
 async def allpredictions(interaction: discord.Interaction):
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=True)
 
     row = await current_round() or await current_round(include_scored=True)
     if not row:
-        await interaction.response.send_message("❌ Keine Runde vorhanden.", ephemeral=True)
+        await reply(interaction, "❌ Keine Runde vorhanden.", ephemeral=True)
         return
 
-    async with db_lock:
+    def _db_allpredictions_0():
         with get_db() as con:
             preds = con.execute(
                 """
@@ -1607,9 +1673,11 @@ async def allpredictions(interaction: discord.Interaction):
                 """,
                 (row["id"],),
             ).fetchall()
+        return preds
+    preds = await run_db(_db_allpredictions_0)
 
     if not preds:
-        await interaction.response.send_message("ℹ️ Noch keine Tipps.", ephemeral=True)
+        await reply(interaction, "ℹ️ Noch keine Tipps.", ephemeral=True)
         return
 
     lines = []
@@ -1641,53 +1709,61 @@ async def allpredictions(interaction: discord.Interaction):
     if len(text) > 3900:
         text = text[:3850] + "\n\n… Anzeige gekürzt."
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         embed=make_embed(f"📋 Predictions — {row['grand_prix']}", text),
         ephemeral=True,
     )
 
 
-@tree.command(name="closeprediction", description="Schließt die offene Prediction manuell.")
+def close_latest_round():
+    with get_db() as con:
+        row = con.execute("SELECT * FROM rounds ORDER BY id DESC LIMIT 1").fetchone()
+        if row is None:
+            return "empty", None, 0
+        if row["status"] != "OPEN":
+            return row["status"], row["grand_prix"], 0
+        con.execute("UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'", (row["id"],))
+        count = con.execute("SELECT COUNT(*) FROM predictions WHERE round_id=?", (row["id"],)).fetchone()[0]
+        return "closed_now", row["grand_prix"], count
+
+
+@tree.command(name="closeprediction", description="Beendet die Tippabgabe; das Ergebnis kann später eingetragen werden.")
 async def closeprediction(interaction: discord.Interaction):
     if not await require_manager(interaction):
         return
-
-    row = await current_round()
-    if not row or row["status"] != "OPEN":
-        await interaction.response.send_message(
-            "❌ Keine offene Runde.",
-            ephemeral=True,
-        )
-        return
-
-    async with db_lock:
-        with get_db() as con:
-            con.execute(
-                "UPDATE rounds SET status='CLOSED' WHERE id=?",
-                (row["id"],),
-            )
-            con.commit()
-
-    await interaction.response.send_message(
-        f"🔒 **{row['grand_prix']}** wurde geschlossen."
-    )
+    await ack(interaction)
+    status, gp, count = await run_db(close_latest_round)
+    if status == "empty":
+        await reply(interaction, "❌ Es gibt noch keine Prediction-Runde. Erstelle zuerst eine mit `/newprediction`.", ephemeral=True)
+    elif status == "CLOSED":
+        await reply(interaction, f"ℹ️ **{gp}** ist bereits geschlossen. Es sind keine neuen Tipps möglich. Die Ergebnisse fehlen noch: `/setpredictionresult`.", ephemeral=True)
+    elif status == "SCORED":
+        await reply(interaction, f"ℹ️ **{gp}** wurde bereits ausgewertet. Die Tippabgabe ist damit automatisch geschlossen. Erstelle bei Bedarf die nächste Runde mit `/newprediction`.", ephemeral=True)
+    elif status == "closed_now":
+        await reply(interaction, f"🔒 **{gp}** wurde geschlossen. **{count}** Tipps gespeichert. Neue Tipps und Bonusantworten sind gesperrt. Die Punkte werden erst mit `/setpredictionresult` berechnet.")
+    else:
+        await reply(interaction, f"❌ **{gp}** hat einen unbekannten Rundenstatus. Bitte `/predictioninfo` und die Railway-Logs prüfen.", ephemeral=True)
 
 
 @tree.command(name="deletepredictionround", description="Löscht die aktuelle offene/geschlossene Runde.")
 async def deletepredictionround(interaction: discord.Interaction):
     if not await require_manager(interaction):
         return
+    await ack(interaction, ephemeral=True)
 
     row = await current_round()
     if not row:
-        await interaction.response.send_message(
+        await reply(interaction, 
             "❌ Keine löschbare Runde.",
             ephemeral=True,
         )
         return
 
-    async with db_lock:
+    def _db_deletepredictionround_0():
         with get_db() as con:
+            latest = con.execute("SELECT status FROM rounds WHERE id=?", (row["id"],)).fetchone()
+            if not latest or latest["status"] not in ("OPEN", "CLOSED"):
+                raise CommandProblem("❌ Die Runde wurde inzwischen gelöscht oder bereits ausgewertet. Bitte /predictioninfo prüfen.")
             qids = [
                 r["id"]
                 for r in con.execute(
@@ -1707,8 +1783,9 @@ async def deletepredictionround(interaction: discord.Interaction):
             con.execute("DELETE FROM predictions WHERE round_id=?", (row["id"],))
             con.execute("DELETE FROM rounds WHERE id=?", (row["id"],))
             con.commit()
+    await run_db(_db_deletepredictionround_0)
 
-    await interaction.response.send_message(
+    await reply(interaction, 
         f"🗑️ **{row['grand_prix']}** samt Tipps und Bonusfragen wurde gelöscht.",
         ephemeral=True,
     )
@@ -1716,7 +1793,7 @@ async def deletepredictionround(interaction: discord.Interaction):
 
 @tree.command(name="predictionhelp", description="Zeigt die Commands des Bots.")
 async def predictionhelp(interaction: discord.Interaction):
-    e = make_embed("❓ WTV Prediction Bot V6")
+    e = make_embed("❓ WTV Prediction Bot V6.1")
     e.add_field(
         name="👥 Für alle",
         value=(
@@ -1736,7 +1813,7 @@ async def predictionhelp(interaction: discord.Interaction):
             "`/newprediction` — neue Runde\n"
             "`/addbonusquestion` — Bonusfrage\n"
             "`/setbonusanswer` — Bonusfrage auswerten\n"
-            "`/closeprediction` — manuell schließen\n"
+            "`/closeprediction` — Tipps vor dem Rennen sperren; keine Auswertung\n"
             "`/setpredictionresult` — Ergebnis + Auswertung\n"
             "`/allpredictions` — alle Tipps\n"
             "`/deletepredictionround` — Test-/Fehlerrunde löschen\n`/resetpredictionseason` — Saison beenden & Wertung auf 0 setzen"
@@ -1782,9 +1859,9 @@ async def resetpredictionseason(
         )
         return
 
-    await interaction.response.defer(ephemeral=True)
+    await ack(interaction, ephemeral=True)
 
-    async with db_lock:
+    def _db_resetpredictionseason_0():
         with get_db() as con:
             stats = {
                 "rounds": con.execute("SELECT COUNT(*) AS c FROM rounds").fetchone()["c"],
@@ -1803,6 +1880,8 @@ async def resetpredictionseason(
         # DB-Datei nach dem Löschen wieder kompakt machen.
         with get_db() as con:
             con.execute("VACUUM")
+        return stats
+    stats = await run_db(_db_resetpredictionseason_0)
 
     embed = make_embed("🧹 Prediction-Saison zurückgesetzt")
     embed.description = (
@@ -1821,7 +1900,7 @@ async def resetpredictionseason(
         inline=False,
     )
     embed.set_footer(text=f"Reset ausgeführt von {interaction.user.display_name}")
-    await interaction.followup.send(embed=embed, ephemeral=True)
+    await reply(interaction, embed=embed, ephemeral=True)
 
 
 
@@ -1835,19 +1914,37 @@ async def on_app_command_error(
     error: app_commands.AppCommandError,
 ):
     original = getattr(error, "original", error)
-    print(f"AppCommandError ({getattr(interaction.command, 'name', '?')}): {original!r}", flush=True)
+    print(f"AppCommandError ({command_name(interaction)}): {original!r}", flush=True)
     traceback.print_exception(type(original), original, original.__traceback__)
-    if isinstance(error, app_commands.CommandSignatureMismatch):
+    if isinstance(original, CommandProblem):
+        msg = str(original)
+    elif isinstance(error, app_commands.CommandSignatureMismatch):
         msg = "❌ Alte Command-Version. Discord neu laden; bei doppelten Commands CLEAR_GLOBAL_COMMANDS prüfen."
+    elif isinstance(error, app_commands.TransformerError):
+        msg = "❌ Eine Command-Eingabe konnte nicht aufgelöst werden. Bitte Command neu öffnen und Fahrer/Optionen erneut auswählen."
     elif isinstance(original, sqlite3.Error):
-        msg = "❌ Datenbankfehler. Bitte die Predictionleitung informieren (Railway Deploy Logs)."
+        reason = str(original).casefold()
+        if "locked" in reason or "busy" in reason:
+            msg = "❌ Die Datenbank ist gerade gesperrt. Bitte kurz warten und erneut versuchen; bei Wiederholung nur eine Bot-Instanz laufen lassen."
+        elif "readonly" in reason or "unable to open" in reason or "disk i/o" in reason:
+            msg = "❌ Die Datenbank kann nicht gelesen oder geschrieben werden. Railway-Volume und DB_PATH prüfen."
+        elif "no such" in reason or "constraint" in reason:
+            msg = "❌ Die Datenbankstruktur passt nicht zum Command. Railway-Logs prüfen; die Datenbank nicht löschen."
+        else:
+            msg = f"❌ Datenbankfehler ({type(original).__name__}). Railway-Logs prüfen."
+    elif isinstance(original, discord.Forbidden):
+        msg = "❌ Discord verweigert den Zugriff. Bot- und Kanalberechtigungen prüfen (Nachrichten senden, Embeds)."
+    elif isinstance(original, discord.NotFound) and getattr(original, "code", 0) in (10062, 10015):
+        print("[TIMING] Discord-Interaktion abgelaufen; Rückmeldung nicht mehr zustellbar.", flush=True)
+        return
+    elif isinstance(original, discord.HTTPException):
+        msg = f"❌ Discord-Anfrage fehlgeschlagen (HTTP {original.status}). Bitte erneut versuchen."
     else:
-        msg = "❌ Beim Ausführen des Commands ist ein Fehler aufgetreten."
-
-    if interaction.response.is_done():
-        await interaction.followup.send(msg, ephemeral=True)
-    else:
-        await interaction.response.send_message(msg, ephemeral=True)
+        msg = f"❌ /{command_name(interaction)} konnte nicht ausgeführt werden ({type(original).__name__}). Details in Railway Deploy Logs."
+    try:
+        await reply(interaction, msg, ephemeral=True)
+    except discord.HTTPException as exc:
+        print(f"Fehlerantwort konnte nicht zugestellt werden: {exc!r}", flush=True)
 
 
 if __name__ == "__main__":

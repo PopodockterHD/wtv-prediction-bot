@@ -1,20 +1,176 @@
-# WTV Prediction Bot V2
+# WTV Prediction Bot V6.1 – Reaktionszeit & Schließen
 
-V2 ist eine deutlich verbesserte Test-/Liga-Version des WTV Prediction Bots.
+## Was ist neu?
+- `/closeprediction` schließt die Tippabgabe vor dem Rennen, ohne Ergebnisse oder Punkte zu verändern. Auch Bonusantworten sind anschließend gesperrt.
+- `/setpredictionresult` wertet eine offene **oder geschlossene** Runde aus. Eine bereits ausgewertete Runde ist automatisch geschlossen; danach ist `/closeprediction` nicht notwendig.
+- Klartextmeldungen unterscheiden keine Runde, bereits geschlossen, bereits ausgewertet, Datenbank-Sperre, Datenbankstruktur, Schreibzugriff und Discord-Fehler.
+- Alle DB-Commands bestätigen Discord vor Datenbankzugriffen. SQLite läuft in einem separaten Worker, Datenbankzugriffe bleiben serialisiert. Keine Discord-Netzwerkantwort hält den DB-Lock. Indizes unterstützen häufige Abfragen.
+- Logs `[TIMING]` enthalten ACK, DB-Wartezeit, DB-Arbeit und Antwort-Netzwerk; `total` ist die Zeit seit Erzeugung der Discord-Interaktion. Damit kann man unterscheiden, ob Discord/Netzwerk oder DB langsam antwortet. Ein Live-Timeout kann trotzdem auftreten, etwa wenn Discord nicht rechtzeitig erreichbar ist.
+- Keine Änderung am Punktesystem, DNF-Anzahl, Sprint oder bestehenden gespeicherten Daten. Keine zusätzlichen Slash-Commands.
 
-## Neu gegenüber V1
+## Testablauf
+1. Bestehendes Volume / DB_PATH behalten, Daten vorsichtshalber sichern. ZIP in bisheriges Repository übernehmen und deployen. `/predictionhelp` zeigt V6.1.
+2. Test-Runde erstellen, `/predict`, `/addbonusquestion`, `/bonuspredict` verwenden.
+3. `/closeprediction` ausführen. Status in `/predictioninfo`: geschlossen; `/predict` und `/bonuspredict` müssen abgelehnt werden. Punkte noch unverändert.
+4. `/closeprediction` wiederholen: bereits geschlossen, Ergebnis steht aus. `/setpredictionresult` verwenden: ausgewertet. Erneutes `/closeprediction`: bereits ausgewertet.
+5. Bei weiterhin langen Wartezeiten die Railway Deploy Logs ab der zugehörigen `[TIMING]`-Zeile und etwaige Fehler schicken. Keine Tokens teilen.
 
-- Eigene WTV-Fahrerliste
-- Fahrer-Autocomplete bei `/predict`
-- Keine Tippfehler mehr bei Fahrernamen
-- Fahrer können Teams zugeordnet werden
-- Fahrer können deaktiviert werden, ohne alte Ergebnisse zu zerstören
-- Prediction-Historie
-- schönere Embeds
-- automatische Deadline in österreichischer Zeit
-- Gesamtwertung über alle ausgewerteten Rennen
-- SQLite-Datenbank
-- Rolle `Predictionleitung` braucht keine Discord-Adminrechte
+Neun lokale Tests mit discord.py und temporärer SQLite-Datenbank bestanden, darunter Schließen, geschlossene Auswertung, wiederholtes Schließen, langsamer DB-Worker, ACK vor einem wartenden DB-Lock, Bonus und Sprint. Kein Live-Discord-Test.
+
+---
+
+## Die zwei großen Änderungen aus V4
+
+### 1. Keine manuelle Fahrerliste mehr
+
+Diese Commands wurden entfernt:
+
+- `/addpredictiondriver`
+- `/editpredictiondriver`
+- `/removepredictiondriver`
+- `/predictiondrivers`
+
+Bei `/predict` wählst du stattdessen direkt Discord-Mitglieder aus.
+
+Beispiel:
+
+- Pole -> Discord-Mitglied auswählen
+- P1 -> Discord-Mitglied auswählen
+- P2 -> Discord-Mitglied auswählen
+- P3 -> Discord-Mitglied auswählen
+- Fastest Lap -> Discord-Mitglied auswählen
+- DNF-Anzahl -> 0 bis 22
+
+Der Bot speichert intern Discord-ID + Servername.
+Bots werden als Fahrer nicht akzeptiert.
+
+Vorteil:
+Ein neuer Fahrer auf dem Discord-Server ist sofort auswählbar.
+Niemand muss vorher eine Bot-Fahrerliste pflegen.
+
+Hinweis:
+V4 kennt bewusst keine spezielle Fahrer-Rolle.
+Damit sind alle menschlichen Servermitglieder auswählbar.
+Eine spätere Version kann auf Wunsch nur Mitglieder einer Rolle wie
+"Fahrer" oder Teamrollen zulassen.
+
+---
+
+## 2. Deadline ist optional
+
+Bei:
+
+`/newprediction`
+
+sind nur diese Angaben nötig:
+
+- Grand Prix
+- Sprint: Ja/Nein
+
+`deadline` ist OPTIONAL.
+
+### Ohne Deadline
+
+Deadline leer lassen.
+
+Dann:
+
+- keine automatischen Erinnerungen
+- keine automatische Schließung
+- Prediction bleibt offen
+
+Bis die Predictionleitung:
+
+`/closeprediction`
+
+oder:
+
+`/setpredictionresult`
+
+verwendet.
+
+### Mit Deadline
+
+Format:
+
+`TT.MM.JJJJ HH:MM`
+
+Beispiel:
+
+`06.09.2026 14:55`
+
+Dann:
+
+- österreichische Zeit (Europe/Vienna)
+- Reminder 60 Minuten vorher
+- Reminder 15 Minuten vorher
+- automatische Schließung zur Deadline
+
+---
+
+# Predictions
+
+Hauptrennen:
+
+- Pole
+- P1
+- P2
+- P3
+- Fastest Lap
+- Anzahl der DNFs (0–22) im Hauptrennen
+- Safety Car Ja/Nein
+
+DNF-Anzahl ist Pflicht: 0 = keine Ausfälle. Genau richtige Anzahl = 4 Punkte.
+
+---
+
+# Sprint
+
+Bei `/newprediction`:
+
+Sprint:
+- Nein
+- Ja
+
+Bei Nein:
+Sprint-Felder werden bei `/predict` ignoriert und müssen nicht ausgefüllt werden.
+
+Bei Ja:
+- Sprint P1
+- Sprint P2
+- Sprint P3
+
+müssen ausgewählt werden.
+
+---
+
+# Bonusfragen
+
+Predictionleitung:
+
+`/addbonusquestion`
+
+Beispiel:
+
+Frage:
+`Gibt es eine rote Flagge?`
+
+Option A:
+`Ja`
+
+Option B:
+`Nein`
+
+Punkte:
+`3`
+
+Mitglieder antworten mit:
+
+`/bonuspredict`
+
+Nach dem Rennen:
+
+`/setbonusanswer`
 
 ---
 
@@ -22,196 +178,28 @@ V2 ist eine deutlich verbesserte Test-/Liga-Version des WTV Prediction Bots.
 
 ## Öffentlich
 
-### `/predictioninfo`
-Zeigt die aktuelle Prediction-Runde.
+- `/predict`
+- `/bonuspredict`
+- `/myprediction`
+- `/predictioninfo`
+- `/predictionstandings`
+- `/predictionhistory`
+- `/bonusquestions`
+- `/predictionhelp`
 
-### `/predict`
-Tippt:
-- Pole
-- P1
-- P2
-- P3
+## Predictionleitung / Admin
 
-Die Fahrer werden aus der WTV-Fahrerliste vorgeschlagen.
-Bis zur Deadline kann der Tipp erneut ausgeführt und dadurch geändert werden.
-
-### `/myprediction`
-Zeigt den eigenen Tipp.
-
-### `/predictionstandings`
-Zeigt die Gesamtwertung.
-
-### `/predictionhistory`
-Zeigt die letzten ausgewerteten Prediction-Rennen.
-
-### `/predictiondrivers`
-Zeigt die aktuell aktiven Fahrer.
-
-### `/predictionhelp`
-Zeigt eine Übersicht der Commands.
-
----
-
-# Management
-
-Benötigt:
-- Discord Administrator
-ODER
-- Rolle `Predictionleitung`
-
-Der Rollenname kann mit `PREDICTION_ROLE_NAME` geändert werden.
-
-### `/addpredictiondriver`
-Fahrer hinzufügen.
-
-Beispiel:
-- name: Mario Trefflinger
-- team: Audi
-
-### `/editpredictiondriver`
-Name oder Team ändern.
-
-### `/removepredictiondriver`
-Fahrer für zukünftige Predictions deaktivieren.
-Alte Tipps bleiben erhalten.
-
-### `/newprediction`
-Neue Runde erstellen.
-
-Deadline-Format:
-`TT.MM.JJJJ HH:MM`
-
-Beispiel:
-`06.09.2026 14:55`
-
-Die Uhrzeit wird als `Europe/Vienna` interpretiert.
-
-### `/closeprediction`
-Schließt die Runde sofort.
-
-### `/setpredictionresult`
-Ergebnis eintragen:
-- Pole
-- P1
-- P2
-- P3
-
-Danach werden alle Tipps automatisch ausgewertet.
-
-### `/allpredictions`
-Zeigt der Predictionleitung alle abgegebenen Tipps.
-
-### `/deletepredictionround`
-Löscht die aktuelle offene/geschlossene Runde.
-Gedacht für Tests oder Fehler.
-
----
-
-# Punktesystem
-
-- Pole exakt richtig: 5 Punkte
-- P1 exakt richtig: 10 Punkte
-- P2 exakt richtig: 8 Punkte
-- P3 exakt richtig: 6 Punkte
-- Fahrer ist auf dem Podium, aber auf einer anderen Position: 2 Punkte
-
-Maximal:
-29 Punkte pro Rennen.
-
-Oben in `bot.py` können die Werte angepasst werden.
-
----
-
-# Empfohlener erster Test
-
-## 1. Fahrer hinzufügen
-
-Beispiel:
-
-`/addpredictiondriver`
-- Mario Trefflinger
-- Audi
-
-Dann weitere Fahrer hinzufügen.
-
-Mindestens 3 Fahrer müssen vorhanden sein.
-
-## 2. Runde erstellen
-
-`/newprediction`
-
-Grand Prix:
-`Niederlande GP`
-
-Deadline:
-`06.09.2026 14:55`
-
-## 3. Prediction abgeben
-
-`/predict`
-
-Discord schlägt die Fahrer automatisch vor.
-
-## 4. Nach dem Rennen
-
-`/setpredictionresult`
-
-Ergebnis eintragen.
-
-Danach:
-
-`/predictionstandings`
-
----
-
-# Discord Developer Portal
-
-1. https://discord.com/developers/applications
-2. `New Application`
-3. Name z. B. `WTV Prediction`
-4. `Bot`
-5. Bot Token erstellen/kopieren
-6. Token niemals öffentlich posten
-7. Unter OAuth2 den Bot einladen
-
-Scopes:
-- `bot`
-- `applications.commands`
-
-Benötigte Bot Permissions:
-- View Channels
-- Send Messages
-- Embed Links
-- Read Message History
-
-Message Content Intent wird nicht benötigt.
-
----
-
-# Lokal starten
-
-Python 3.11+ empfohlen.
-
-```bash
-pip install -r requirements.txt
-```
-
-PowerShell:
-
-```powershell
-$env:DISCORD_TOKEN="DEIN_TOKEN"
-$env:GUILD_ID="DEINE_SERVER_ID"
-$env:PREDICTION_ROLE_NAME="Predictionleitung"
-python bot.py
-```
-
-Mit `GUILD_ID` werden Commands beim Testen direkt für diesen Server synchronisiert.
+- `/newprediction`
+- `/addbonusquestion`
+- `/setbonusanswer`
+- `/closeprediction`
+- `/setpredictionresult`
+- `/allpredictions`
+- `/deletepredictionround`
 
 ---
 
 # Railway
-
-Repository zu GitHub hochladen und mit Railway verbinden.
 
 Variables:
 
@@ -220,6 +208,13 @@ DISCORD_TOKEN=DEIN_TOKEN
 GUILD_ID=DEINE_SERVER_ID
 PREDICTION_ROLE_NAME=Predictionleitung
 DB_PATH=/data/predictions.db
+CLEAR_GLOBAL_COMMANDS=0
+```
+
+Railway Volume:
+
+```text
+/data
 ```
 
 Start Command:
@@ -228,42 +223,53 @@ Start Command:
 python bot.py
 ```
 
-## Wichtig für SQLite
+---
 
-Für echten Dauerbetrieb auf Railway solltest du ein Volume verwenden.
+# Update von V3
 
-Mount-Pfad:
-`/data`
+V4 benutzt die bestehende SQLite-Datenbank weiter.
 
-Dann:
-`DB_PATH=/data/predictions.db`
+Die alte `drivers`-Tabelle wird aus Kompatibilitätsgründen nicht gelöscht,
+aber V4 benutzt sie nicht mehr.
 
-Ohne persistentes Volume kann eine lokale SQLite-Datei bei einem neuen Deployment verloren gehen.
+Alte bereits gespeicherte Fahrer-Namen aus V2/V3 können in historischen
+Predictions weiterhin angezeigt werden.
+
+Vor einem Update mit echten Liga-Daten trotzdem immer ein Backup der
+`predictions.db` machen.
+
 
 ---
 
-# Dateien
+# Neu in V5: Saison-Reset
 
-- `bot.py`
-- `requirements.txt`
-- `.env.example`
-- `.gitignore`
-- `Procfile`
-- `README_DE.md`
+Mit:
 
----
+`/resetpredictionseason`
 
-# Mögliche V3-Funktionen
+kann die Predictionleitung bzw. ein Discord-Administrator nach Saisonende
+alle gespeicherten Prediction-Daten löschen.
 
-- Fastest Lap Prediction
-- DNF Prediction
-- Safety-Car-Ja/Nein
-- Sprint Predictions
-- Bonusfragen
-- Team-/Konstrukteurs-Predictions
-- einzelne Runden-Ranglisten abrufen
-- Fahrerstatistiken je Tipper
-- Admin-Punktekorrektur
-- automatische Erinnerungen vor Deadline
-- Buttons/Select-Menüs
-- automatische Veröffentlichung in einem festen Prediction-Channel
+Der Command löscht:
+
+- alle Prediction-Runden
+- alle abgegebenen Tipps
+- alle errechneten Prediction-Punkte
+- alle Bonusfragen
+- alle Bonusantworten und Bonuspunkte
+
+Dadurch steht `/predictionstandings` anschließend wieder bei **0** und die
+neue Saison kann mit `/newprediction` beginnen.
+
+## Sicherheitsabfrage
+
+Der Command verlangt eine Auswahl:
+
+- `Nein – abbrechen`
+- `Ja – Saison wirklich zurücksetzen`
+
+Nur bei `Ja` wird tatsächlich gelöscht.
+
+WICHTIG:
+Der Reset ist dauerhaft. Wenn alte Saison-Daten später noch gebraucht werden,
+vorher ein Backup der `predictions.db` erstellen.
