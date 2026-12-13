@@ -4,6 +4,8 @@ import asyncio
 import traceback
 from time import perf_counter
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
+from threading import local
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from typing import Optional
@@ -14,7 +16,7 @@ from discord.ext import commands, tasks
 
 
 # ============================================================
-# WTV Prediction Bot V6.1
+# WTV Prediction Bot V6.2
 # ============================================================
 # V5:
 # - KEINE manuelle Fahrerliste mehr
@@ -62,21 +64,84 @@ intents = discord.Intents.default()
 bot = commands.Bot(command_prefix="!", intents=intents)
 tree = bot.tree
 db_lock = asyncio.Lock()
+db_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="prediction-sqlite")
+db_state = local()
+# WAL reduces filesystem syncs. NORMAL can lose recent commits on a host/power failure;
+# FULL is available if maximum durability is preferred. Never use synchronous=OFF.
+SQLITE_JOURNAL_MODE = os.getenv("SQLITE_JOURNAL_MODE", "WAL").strip().upper()
+SQLITE_SYNCHRONOUS = os.getenv("SQLITE_SYNCHRONOUS", "NORMAL").strip().upper()
+if SQLITE_JOURNAL_MODE not in ("WAL", "DELETE"):
+    raise ValueError("SQLITE_JOURNAL_MODE muss WAL oder DELETE sein")
+if SQLITE_SYNCHRONOUS not in ("NORMAL", "FULL"):
+    raise ValueError("SQLITE_SYNCHRONOUS muss NORMAL oder FULL sein")
 
 
 # ============================================================
 # DB
 # ============================================================
 
-@contextmanager
-def get_db():
+def open_db():
+    start = perf_counter()
     con = sqlite3.connect(DB_PATH, timeout=1.0)
     con.row_factory = sqlite3.Row
+    try:
+        mode = con.execute("PRAGMA journal_mode").fetchone()[0].upper()
+        if mode != SQLITE_JOURNAL_MODE:
+            try:
+                mode = con.execute(f"PRAGMA journal_mode={SQLITE_JOURNAL_MODE}").fetchone()[0].upper()
+            except sqlite3.OperationalError as exc:
+                # Retain prior journal mode when WAL is unsupported. Fail closed if DB unreadable.
+                print(f"[DB] Journalmodus konnte nicht geändert werden: {exc}", flush=True)
+                mode = con.execute("PRAGMA journal_mode").fetchone()[0].upper()
+        sync = SQLITE_SYNCHRONOUS if mode == "WAL" else "FULL"
+        con.execute(f"PRAGMA synchronous={sync}")
+        if mode == "WAL":
+            con.execute("PRAGMA wal_autocheckpoint=1000")
+        print(f"[DB] SQLite geöffnet: journal={mode}, synchronous={sync}, {(perf_counter()-start)*1000:.0f} ms", flush=True)
+        return con
+    except BaseException:
+        con.close()
+        raise
+
+
+def close_worker_db():
+    con = getattr(db_state, "connection", None)
+    if con is not None:
+        db_state.connection = None
+        db_state.path = None
+        con.close()
+
+
+def on_db_worker(fn):
+    db_state.active = True
+    return fn()
+
+
+@contextmanager
+def get_db():
+    # The worker owns a connection for the entire bot lifetime. Opening/closing the
+    # last WAL connection per command would force expensive checkpoints repeatedly.
+    persistent = getattr(db_state, "active", False)
+    if persistent:
+        if getattr(db_state, "path", None) != DB_PATH or getattr(db_state, "connection", None) is None:
+            close_worker_db()
+            db_state.connection = open_db()
+            db_state.path = DB_PATH
+        con = db_state.connection
+    else:
+        con = open_db()
     try:
         with con:
             yield con
     finally:
-        con.close()
+        if not persistent:
+            con.close()
+
+
+def commit_db(con):
+    start = perf_counter()
+    con.commit()
+    print(f"[TIMING] SQLite COMMIT={(perf_counter()-start)*1000:.0f} ms", flush=True)
 
 
 async def run_db(fn):
@@ -84,7 +149,7 @@ async def run_db(fn):
     queued = perf_counter()
     async with db_lock:
         started = perf_counter()
-        worker = asyncio.create_task(asyncio.to_thread(fn))
+        worker = asyncio.get_running_loop().run_in_executor(db_executor, on_db_worker, fn)
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
@@ -213,7 +278,7 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS idx_bonus_round ON bonus_questions(round_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_answers_round_user ON bonus_answers(round_id, user_id)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_predictions_user ON predictions(user_id)")
-        con.commit()
+        commit_db(con)
 
 
 # ============================================================
@@ -393,7 +458,7 @@ async def maybe_auto_close(row):
     def _db_maybe_auto_close_0():
         with get_db() as con:
             con.execute("UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'", (row["id"],))
-            con.commit()
+            commit_db(con)
             return con.execute("SELECT * FROM rounds WHERE id=?", (row["id"],)).fetchone()
     return await run_db(_db_maybe_auto_close_0)
 
@@ -588,7 +653,7 @@ async def reminder_loop():
                         "UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'",
                         (row["id"],),
                     )
-                    con.commit()
+                    commit_db(con)
             await run_db(_db_reminder_loop_1)
             continue
 
@@ -600,7 +665,7 @@ async def reminder_loop():
                         "UPDATE rounds SET reminder_15_sent=1 WHERE id=?",
                         (row["id"],),
                     )
-                    con.commit()
+                    commit_db(con)
             await run_db(_db_reminder_loop_2)
 
         elif minutes_left <= REMINDER_1_MINUTES and not row["reminder_60_sent"]:
@@ -611,7 +676,7 @@ async def reminder_loop():
                         "UPDATE rounds SET reminder_60_sent=1 WHERE id=?",
                         (row["id"],),
                     )
-                    con.commit()
+                    commit_db(con)
             await run_db(_db_reminder_loop_3)
 
 
@@ -624,9 +689,33 @@ async def before_reminder_loop():
 # Events
 # ============================================================
 
+def sqlite_checkpoint():
+    with get_db() as con:
+        if con.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal":
+            start = perf_counter()
+            busy, frames, done = con.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+            print(f"[TIMING] SQLite CHECKPOINT={(perf_counter()-start)*1000:.0f} ms, frames={frames}, done={done}, busy={busy}", flush=True)
+
+
+@tasks.loop(minutes=2)
+async def checkpoint_loop():
+    if db_lock.locked():
+        return  # do not deliberately queue maintenance behind a user operation
+    try:
+        await run_db(sqlite_checkpoint)
+    except sqlite3.Error as exc:
+        print(f"[DB] Checkpoint später erneut versuchen: {exc}", flush=True)
+
+
+@checkpoint_loop.before_loop
+async def before_checkpoint_loop():
+    await bot.wait_until_ready()
+    await asyncio.sleep(120)
+
+
 @bot.event
 async def setup_hook():
-    init_db()
+    await run_db(init_db)
 
     if GUILD_ID:
         guild = discord.Object(id=int(GUILD_ID))
@@ -649,9 +738,11 @@ async def setup_hook():
 
 @bot.event
 async def on_ready():
-    print(f"🏁 WTV Prediction Bot V6.1 online als {bot.user} ({bot.user.id})")
+    print(f"🏁 WTV Prediction Bot V6.2 online als {bot.user} ({bot.user.id})")
     if not reminder_loop.is_running():
         reminder_loop.start()
+    if not checkpoint_loop.is_running():
+        checkpoint_loop.start()
 
 
 # ============================================================
@@ -740,7 +831,7 @@ async def newprediction(
                     now_iso(),
                 ),
             )
-            con.commit()
+            commit_db(con)
     await run_db(_db_newprediction_0)
 
     e = make_embed(f"🏁 Neue Prediction — {clean(grand_prix)}")
@@ -933,7 +1024,7 @@ async def predict(
                     now_iso(),
                 ),
             )
-            con.commit()
+            commit_db(con)
     await run_db(_db_predict_0)
 
     e = make_embed("✅ Prediction gespeichert")
@@ -1033,7 +1124,7 @@ async def addbonusquestion(
                 ),
             )
             qid = cur.lastrowid
-            con.commit()
+            commit_db(con)
         return qid
     qid = await run_db(_db_addbonusquestion_0)
 
@@ -1168,7 +1259,7 @@ async def bonuspredict(
                     now_iso(),
                 ),
             )
-            con.commit()
+            commit_db(con)
     await run_db(_db_bonuspredict_1)
 
     await reply(interaction, 
@@ -1229,7 +1320,7 @@ async def setbonusanswer(
                 """,
                 (correct, q["points"], qid),
             )
-            con.commit()
+            commit_db(con)
         return correct
     correct = await run_db(_db_setbonusanswer_0)
 
@@ -1394,7 +1485,7 @@ async def setpredictionresult(
                 """,
                 (now_iso(), row["id"]),
             )
-            con.commit()
+            commit_db(con)
         return ranking
     ranking = await run_db(_db_setpredictionresult_0)
 
@@ -1724,6 +1815,7 @@ def close_latest_round():
             return row["status"], row["grand_prix"], 0
         con.execute("UPDATE rounds SET status='CLOSED' WHERE id=? AND status='OPEN'", (row["id"],))
         count = con.execute("SELECT COUNT(*) FROM predictions WHERE round_id=?", (row["id"],)).fetchone()[0]
+        commit_db(con)
         return "closed_now", row["grand_prix"], count
 
 
@@ -1782,7 +1874,7 @@ async def deletepredictionround(interaction: discord.Interaction):
             con.execute("DELETE FROM bonus_questions WHERE round_id=?", (row["id"],))
             con.execute("DELETE FROM predictions WHERE round_id=?", (row["id"],))
             con.execute("DELETE FROM rounds WHERE id=?", (row["id"],))
-            con.commit()
+            commit_db(con)
     await run_db(_db_deletepredictionround_0)
 
     await reply(interaction, 
@@ -1793,7 +1885,7 @@ async def deletepredictionround(interaction: discord.Interaction):
 
 @tree.command(name="predictionhelp", description="Zeigt die Commands des Bots.")
 async def predictionhelp(interaction: discord.Interaction):
-    e = make_embed("❓ WTV Prediction Bot V6.1")
+    e = make_embed("❓ WTV Prediction Bot V6.2")
     e.add_field(
         name="👥 Für alle",
         value=(
@@ -1875,11 +1967,9 @@ async def resetpredictionseason(
             con.execute("DELETE FROM bonus_questions")
             con.execute("DELETE FROM predictions")
             con.execute("DELETE FROM rounds")
-            con.commit()
+            commit_db(con)
 
-        # DB-Datei nach dem Löschen wieder kompakt machen.
-        with get_db() as con:
-            con.execute("VACUUM")
+        # Kein VACUUM im Command: SQLite nutzt freie Seiten für neue Runden wieder.
         return stats
     stats = await run_db(_db_resetpredictionseason_0)
 
